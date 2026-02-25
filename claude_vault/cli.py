@@ -8,14 +8,17 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
+from .cloud import ZoComputerBackend
 from .code_parser import ClaudeCodeHistoryParser
-from .config import get_config_path, load_config
+from .config import get_config_path, load_config, save_config
 from .parser import ClaudeExportParser
 from .state import StateManager
 from .sync import SyncEngine
 from .tagging import OfflineTagGenerator
 
 app = typer.Typer(help="Claude Vault - Sync Claude conversations to Obsidian")
+cloud_app = typer.Typer(help="Zo.computer cloud sync commands")
+app.add_typer(cloud_app, name="cloud")
 console = Console()
 
 
@@ -390,6 +393,130 @@ def config():
 
     if typer.confirm("Do you want to edit the configuration?"):
         typer.launch(str(get_config_path()))
+
+
+@cloud_app.command("setup")
+def cloud_setup(
+    host: str = typer.Option(..., prompt="Zo.computer host (e.g. alice.zo.computer)"),
+    username: str = typer.Option(..., prompt="SSH username"),
+    port: int = typer.Option(22, prompt="SSH port"),
+    key_path: str = typer.Option("", prompt="SSH private key path (leave blank for agent)"),
+    remote_path: str = typer.Option("~/claude-vault", prompt="Remote vault path"),
+):
+    """Configure Zo.computer SSH connection settings."""
+    cfg = load_config()
+    cfg.zo.host = host
+    cfg.zo.username = username
+    cfg.zo.port = port
+    cfg.zo.key_path = key_path
+    cfg.zo.remote_path = remote_path
+    save_config(cfg)
+    console.print("[green]✓ Zo.computer settings saved.[/green]")
+    console.print(f"[dim]Config: {get_config_path()}[/dim]")
+
+
+@cloud_app.command("push")
+def cloud_push(vault_path: Optional[Path] = None):
+    """Push local vault to Zo.computer."""
+    vault_path = vault_path or Path.cwd()
+    cfg = load_config()
+
+    if not cfg.zo.host:
+        console.print("[red]✗ Zo.computer not configured. Run: claude-vault cloud setup[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"[blue]☁  Pushing vault to {cfg.zo.host}...[/blue]")
+    try:
+        with ZoComputerBackend(
+            host=cfg.zo.host,
+            username=cfg.zo.username,
+            remote_path=cfg.zo.remote_path,
+            port=cfg.zo.port,
+            key_path=cfg.zo.key_path,
+        ) as backend:
+            result = backend.push(vault_path)
+    except Exception as e:
+        console.print(f"[red]✗ Push failed: {e}[/red]")
+        raise typer.Exit(1)
+
+    table = Table(show_header=True, header_style="bold magenta")
+    table.add_column("Status", style="dim")
+    table.add_column("Count", justify="right")
+    table.add_row("Uploaded", f"[green]{result['uploaded']}[/green]")
+    table.add_row("Skipped (unchanged)", f"[dim]{result['skipped']}[/dim]")
+    if result["errors"]:
+        table.add_row("Errors", f"[red]{result['errors']}[/red]")
+    console.print(table)
+    console.print("[green]✓ Push complete![/green]")
+
+
+@cloud_app.command("pull")
+def cloud_pull(vault_path: Optional[Path] = None):
+    """Pull vault from Zo.computer to local machine."""
+    vault_path = vault_path or Path.cwd()
+    cfg = load_config()
+
+    if not cfg.zo.host:
+        console.print("[red]✗ Zo.computer not configured. Run: claude-vault cloud setup[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"[blue]☁  Pulling vault from {cfg.zo.host}...[/blue]")
+    try:
+        with ZoComputerBackend(
+            host=cfg.zo.host,
+            username=cfg.zo.username,
+            remote_path=cfg.zo.remote_path,
+            port=cfg.zo.port,
+            key_path=cfg.zo.key_path,
+        ) as backend:
+            result = backend.pull(vault_path)
+    except Exception as e:
+        console.print(f"[red]✗ Pull failed: {e}[/red]")
+        raise typer.Exit(1)
+
+    table = Table(show_header=True, header_style="bold magenta")
+    table.add_column("Status", style="dim")
+    table.add_column("Count", justify="right")
+    table.add_row("Downloaded", f"[green]{result['downloaded']}[/green]")
+    table.add_row("Skipped (up-to-date)", f"[dim]{result['skipped']}[/dim]")
+    if result["errors"]:
+        table.add_row("Errors", f"[red]{result['errors']}[/red]")
+    console.print(table)
+    console.print("[green]✓ Pull complete![/green]")
+
+
+@cloud_app.command("status")
+def cloud_status(vault_path: Optional[Path] = None):
+    """Show what is stored on the Zo.computer remote server."""
+    vault_path = vault_path or Path.cwd()
+    cfg = load_config()
+
+    if not cfg.zo.host:
+        console.print("[red]✗ Zo.computer not configured. Run: claude-vault cloud setup[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"[blue]☁  Checking remote status on {cfg.zo.host}...[/blue]")
+    try:
+        with ZoComputerBackend(
+            host=cfg.zo.host,
+            username=cfg.zo.username,
+            remote_path=cfg.zo.remote_path,
+            port=cfg.zo.port,
+            key_path=cfg.zo.key_path,
+        ) as backend:
+            info = backend.remote_status()
+    except Exception as e:
+        console.print(f"[red]✗ Connection failed: {e}[/red]")
+        raise typer.Exit(1)
+
+    table = Table(show_header=False)
+    table.add_column("Property", style="cyan")
+    table.add_column("Value")
+    table.add_row("Host", info["host"])
+    table.add_row("Remote path", info["remote_path"])
+    table.add_row("Conversations stored", str(info["conversation_count"]))
+    table.add_row("Total size", f"{info['total_size_kb']} KB")
+    console.print(table)
 
 
 if __name__ == "__main__":
